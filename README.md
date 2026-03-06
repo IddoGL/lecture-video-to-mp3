@@ -1,16 +1,18 @@
-# Eschatology – Audio conversion & post-processing
+# Lecture / series video → MP3
 
-Convert lecture videos to MP3, trim silence, resolve duplicates, and optionally merge same-date recordings by content (Whisper + GPU).
+Convert lecture or series videos to dated MP3s, trim silence, resolve duplicates, and optionally merge same-date recordings by content (Whisper + GPU). Works for any series: use `--prefix` to set the output name (e.g. `eskatologi`, `physics_101`). Default prefix is `eskatologi` so existing workflows stay the same.
 
 ---
 
 ## Folder structure
 
 ```
-Eschatology/
+project/
 ├── Source/          ← Put all video/audio files here (.mp4, .mkv, .m4a, etc.)
 ├── Audio/           ← Converted MP3s (+ log files)
 │   └── Merged/      ← Content-merged same-date files (merge script; originals stay in Audio/)
+│       └── Transcripts/  ← Transcript .txt files (merged + per-source)
+├── lecture_audio_utils.py   ← Shared naming & date logic
 ├── convert_to_audio.py
 ├── postprocess_audio.py
 ├── merge_duplicates_by_content.py
@@ -36,16 +38,21 @@ Eschatology/
 Reads from **Source/**, writes to **Audio/**.
 
 - Combines "Part 1", "Part 2", … into one file per date.
-- Names: `eskatologi_{day:02d}_{month:02d}_{year}.mp3` (year 2026 if not in filename).
+- Names: `{prefix}_{day:02d}_{month:02d}_{year}.mp3`. Default prefix is `eskatologi`; default year is **current year** when not in the filename.
 - Originals in Source/ are not modified.
 
 ```bash
-python convert_to_audio.py --what-if   # preview
-python convert_to_audio.py            # run
+python convert_to_audio.py --what-if   # preview (default prefix: eskatologi)
+python convert_to_audio.py             # run
+python convert_to_audio.py --prefix physics_101 --year 2025   # different series
 ```
 
 | Option | Default | Description |
 |--------|---------|-------------|
+| `--prefix` | `eskatologi` | Output filename prefix (use same value in postprocess and merge). |
+| `--year` | current year | Default year when the filename has no date. |
+| `--use-file-date` | off | If the filename has no date, use file modification time or media creation time (ffprobe) for the output date. When off, the script may **ask** you once whether to use file date for files without a date (unless `--no-prompt`). |
+| `--no-prompt` | off | Do not ask to use file date when date is missing; use default `01_01_<year>` for those files. Use this in scripts or when stdin is not a TTY. |
 | `--what-if` | off | Preview only; no conversion. |
 | `--output-dir` | `Audio` | Output folder for MP3s. |
 | `--source-dir` | `Source` | Folder containing source videos. |
@@ -76,7 +83,7 @@ Trims prolonged silence (start/end) and optionally resolves duplicates. **Order 
 
 **If you interrupt during step 1, no files are removed.** To keep duplicate pairs for the merge script, run with `--no-dedup` (trim only) or run merge first.
 
-Writes a **log file** to `Audio/postprocess_YYYYMMDD_HHMMSS.log` (or `--log path`): each trim and each removal with reason (e.g. "REMOVED: file.mp3 — duplicate of same date; kept longer/clearer file").
+Writes a **log file** to `Audio/postprocess_YYYYMMDD_HHMMSS.log` (or `--log path`): for each file, duration before/after trim, and for dedup the kept/removed files with duration and mean volume and the reason (e.g. "REMOVED: file.mp3 (duration=45.2s, mean_volume=-28.0 dB) — duplicate of same date; kept other (longer and/or clearer).").
 
 ```bash
 python postprocess_audio.py
@@ -84,6 +91,7 @@ python postprocess_audio.py
 
 | Option | Default | Description |
 |--------|---------|-------------|
+| `--prefix` | `eskatologi` | Must match the prefix used by `convert_to_audio.py` for duplicate detection. |
 | `--no-trim` | off | Skip silence trimming. |
 | `--no-dedup` | off | Skip duplicate resolution; **no files deleted.** Use this if you plan to run merge later or only want trimming. |
 | `--dry-run` | off | Print what would be done; no changes to files. |
@@ -96,7 +104,9 @@ python postprocess_audio.py
 
 For **same-date pairs only** (e.g. `eskatologi_21_02_2026.mp3` and `_2`): transcribes both with Whisper (GPU), aligns by text, exports **one** merged MP3 per date. **Originals are never deleted**; merged files are written to **Audio/Merged/** (or `--output-dir`). Run this **before** postprocess if you want merging; after postprocess dedup there are no pairs left.
 
-Writes a **log file** to `Audio/merge_YYYYMMDD_HHMMSS.log` (or `--log path`): each merge (files A + B → output path).
+**Transcriptions** are saved by default in a **Transcripts** subfolder under the merge output (e.g. `Audio/Merged/Transcripts/`) for a cleaner layout: `{prefix}_{date}_transcript.txt` (merged, timestamped), plus `_source_A.txt` and `_source_B.txt`. Use `--transcript-dir` to change the subfolder name or path; use `--no-save-transcript` to skip.
+
+Writes a **detailed log file** to `Audio/merge_YYYYMMDD_HHMMSS.log` (or `--log path`): for each merge, segment counts and duration from A/B, block count, output paths (MP3 + transcript files).
 
 ```bash
 python merge_duplicates_by_content.py --dry-run   # preview
@@ -105,8 +115,11 @@ python merge_duplicates_by_content.py             # run
 
 | Option | Default | Description |
 |--------|---------|-------------|
+| `--prefix` | `eskatologi` | Must match the prefix used by `convert_to_audio.py` (merged output: `{prefix}_DD_MM_YYYY.mp3`). |
 | `--model` | `small` | Whisper model: `tiny`, `base`, `small`, `medium`, `large-v2`, `large-v3`. |
 | `--language` | auto | Language code; default auto-detects (mixed Indonesian/English). |
+| `--transcript-dir` | `Transcripts` | Subfolder for transcript .txt files (under merge output; e.g. `Audio/Merged/Transcripts/`). Use a different name or absolute path to change. |
+| `--no-save-transcript` | off | Do not write transcript .txt files (merged + per-source). |
 | `--dry-run` | off | Print what would be done; no changes. |
 | `--cpu` | off | Use CPU only (no CUDA). Use this if you get "cublas64_12.dll not found" or CUDA errors; script will be slower but needs no GPU drivers/toolkit. |
 | `--output-dir` | `Merged` | Subfolder under Audio/ for merged files (e.g. `Audio/Merged/`). Originals in Audio/ are never deleted. |
@@ -127,5 +140,6 @@ python merge_duplicates_by_content.py             # run
 | **Trim only, keep pairs for merge** | 1) `convert_to_audio.py` → 2) `postprocess_audio.py --no-dedup` (trim only; no files deleted). Then run merge when ready. |
 | **Best coverage (GPU)** | 1) `convert_to_audio.py` → 2) `merge_duplicates_by_content.py` → 3) `postprocess_audio.py --no-dedup` (trim only). Merge combines both recordings by content; then trim silence. |
 | **Interrupted postprocess** | If you stopped during **step 1 (trim)**, no files were deleted; you still have both files per date. Run `merge_duplicates_by_content.py` if you want content merge, or run `postprocess_audio.py --no-dedup` to only trim from here. |
+| **Different series** | Use the same `--prefix` in all three scripts (e.g. `--prefix my_course`). Convert produces `my_course_DD_MM_YYYY.mp3`; postprocess and merge use that prefix to find same-date groups. |
 
 Log files are written into **Audio/** (or the path you set with `--log`) so you can see exactly what was trimmed, kept, removed, or merged.

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """
-Convert all videos in this folder to MP3 (originals kept).
-Groups "Part 1", "Part 2", ... into single combined audio.
-Output names: eskatologi_{day:02d}_{month:02d}_{year}.mp3 (year=2026 if not specified).
+Convert lecture/series videos to MP3 (originals kept).
+Groups "Part 1", "Part 2", ... into single combined audio per date.
+Output names: {prefix}_{day:02d}_{month:02d}_{year}.mp3 (prefix and year configurable).
+Use --prefix for any series (e.g. eskatologi, physics_101); default year is current year.
 """
 from __future__ import annotations
 
 import argparse
+import datetime
 import re
 import shutil
 import subprocess
@@ -14,84 +16,14 @@ import sys
 import tempfile
 from pathlib import Path
 
-try:
-    from imageio_ffmpeg import get_ffmpeg_exe
-except ImportError:
-    get_ffmpeg_exe = None
-
-MEDIA_EXT = {".mp4", ".mkv", ".avi", ".mov", ".m4a", ".webm", ".wmv", ".flv"}
-DEFAULT_YEAR = 2026
-MONTH_NAMES = {
-    "jan": 1, "januari": 1, "feb": 2, "februari": 2, "mar": 3, "maret": 3,
-    "apr": 4, "april": 4, "mei": 5, "may": 5, "jun": 6, "juni": 6, "jul": 7, "juli": 7,
-    "aug": 8, "agus": 8, "sep": 9, "sept": 9, "okt": 10, "oct": 10, "nov": 11, "des": 12, "dec": 12,
-}
-
-
-def get_ffmpeg() -> str:
-    if get_ffmpeg_exe is not None:
-        try:
-            return get_ffmpeg_exe()
-        except RuntimeError:
-            pass
-    exe = shutil.which("ffmpeg")
-    if exe:
-        return exe
-    print("FFmpeg not found. Install: pip install imageio-ffmpeg  (or install ffmpeg on PATH)", file=sys.stderr)
-    sys.exit(1)
-
-
-def parse_date_from_filename(name: str) -> tuple[int, int, int] | None:
-    """
-    Extract (day, month, year) from filename. Year defaults to DEFAULT_YEAR.
-    Returns None if no date could be parsed.
-    """
-    name_lower = name.lower()
-    year = DEFAULT_YEAR
-
-    # YYYY-MM-DD (e.g. Zoom Meeting 2026-02-13 ...)
-    m = re.search(r"20\d{2}-(\d{1,2})-(\d{1,2})", name, re.IGNORECASE)
-    if m:
-        year = int(m.group(0)[:4])
-        month = int(m.group(1))
-        day = int(m.group(2))
-        return (day, month, year)
-
-    # YYYY-MM only (e.g. Zoom Meeting 2026-02 Eskatologi)
-    m = re.search(r"(20\d{2})-(\d{1,2})(?:\s|$|[^\d])", name)
-    if m:
-        year = int(m.group(1))
-        month = int(m.group(2))
-        return (1, month, year)  # no day → use 01
-
-    # DD-MM-YYYY or D-M-YYYY (e.g. 20-02-2026)
-    m = re.search(r"(\d{1,2})-(\d{1,2})-(20\d{2})", name)
-    if m:
-        day = int(m.group(1))
-        month = int(m.group(2))
-        year = int(m.group(3))
-        return (day, month, year)
-
-    # "21 Feb" or "28 Feb" or "6 Feb"
-    m = re.search(r"(\d{1,2})\s+([a-z]+)\s*$", name_lower)
-    if m:
-        day = int(m.group(1))
-        mon_str = m.group(2).strip()
-        for key, val in MONTH_NAMES.items():
-            if mon_str.startswith(key) or key.startswith(mon_str):
-                return (day, val, year)
-        return (day, 1, year)  # unknown month → 01
-
-    # "6.2" as in Eskatologi 6.2 → treat as 6 Feb (day 6, month 2)
-    m = re.search(r"(\d{1,2})\.(\d{1,2})\s*$", name)
-    if m:
-        day = int(m.group(1))
-        month = int(m.group(2))
-        if 1 <= month <= 12:
-            return (day, month, year)
-        return (day, 2, year)  # e.g. 6.2 → 6 Feb
-
-    return None
+from lecture_audio_utils import (
+    MEDIA_EXT,
+    default_year,
+    get_date_from_file_metadata,
+    get_ffmpeg,
+    output_basename,
+    parse_date_from_filename,
+)
 
 
 def part_info(name: str) -> tuple[bool, int | None, str]:
@@ -102,13 +34,8 @@ def part_info(name: str) -> tuple[bool, int | None, str]:
         return (False, None, base)
     part_num = int(m.group(1))
     base_trimmed = re.sub(r"\s*part\s*\d+\s*$", "", base, flags=re.IGNORECASE).strip()
-    # Normalize: remove time like "19-01-26" so Part 1/2/3 of same date group together
     base_trimmed = re.sub(r"\s+\d{2}-\d{2}-\d{2}\s+", " ", base_trimmed).strip()
     return (True, part_num, base_trimmed)
-
-
-def output_basename(day: int, month: int, year: int) -> str:
-    return f"eskatologi_{day:02d}_{month:02d}_{year}"
 
 
 def convert_to_mp3(ffmpeg_exe: str, src: Path, dst: Path) -> bool:
@@ -131,7 +58,6 @@ def convert_to_mp3(ffmpeg_exe: str, src: Path, dst: Path) -> bool:
 def merge_mp3(ffmpeg_exe: str, paths: list[Path], out: Path) -> None:
     with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
         for p in paths:
-            # Escape single quotes for ffmpeg concat
             line = "file '" + str(p).replace("'", "'\\''") + "'"
             f.write(line + "\n")
         list_path = f.name
@@ -148,8 +74,14 @@ def merge_mp3(ffmpeg_exe: str, paths: list[Path], out: Path) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Convert videos to MP3 (eskatologi_DD_MM_YYYY).")
+    parser = argparse.ArgumentParser(
+        description="Convert lecture/series videos to MP3. Output: {prefix}_DD_MM_YYYY.mp3"
+    )
     parser.add_argument("--what-if", action="store_true", help="Only print planned conversions")
+    parser.add_argument("--prefix", default="eskatologi", help="Output filename prefix (default: eskatologi)")
+    parser.add_argument("--year", type=int, default=None, help="Default year when not in filename (default: current year)")
+    parser.add_argument("--use-file-date", action="store_true", help="If filename has no date, use file/modification or media creation time from metadata (no prompt)")
+    parser.add_argument("--no-prompt", action="store_true", help="Do not ask to use file date when date is missing; use default 01_01_<year> instead")
     parser.add_argument("--output-dir", default="Audio", help="Output subfolder for MP3s")
     parser.add_argument("--source-dir", default="Source", help="Folder containing source videos (default: Source)")
     parser.add_argument("--folder", default=None, help="Project root (default: script dir)")
@@ -159,6 +91,10 @@ def main() -> None:
     source_dir = folder / args.source_dir
     out_dir = folder / args.output_dir
     what_if = args.what_if
+    use_file_date = args.use_file_date
+    no_prompt = args.no_prompt
+    prefix = args.prefix.strip() or "eskatologi"
+    default_yr = args.year if args.year is not None else default_year()
 
     if not what_if:
         ffmpeg_exe = get_ffmpeg()
@@ -173,7 +109,6 @@ def main() -> None:
         print("No video/audio files found.")
         return
 
-    # Group by "part" base name
     part_groups: dict[str, dict[int, Path]] = {}
     standalone: list[Path] = []
 
@@ -189,22 +124,47 @@ def main() -> None:
             standalone.append(f)
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    print(f"Output folder: {out_dir}")
 
-    temp_dir = Path(tempfile.mkdtemp(prefix="eskatology_audio_"))
+    # Count how many outputs would have no date (so we can optionally prompt)
+    no_date_count = 0
+    for key, group in part_groups.items():
+        files_ordered = [group[n] for n in sorted(group.keys())]
+        if not parse_date_from_filename(files_ordered[0].stem, default_yr):
+            no_date_count += 1
+    for f in standalone:
+        if not parse_date_from_filename(f.stem, default_yr):
+            no_date_count += 1
+
+    if no_date_count > 0 and not use_file_date and not no_prompt and not what_if and sys.stdin.isatty():
+        try:
+            reply = input(
+                f"{no_date_count} file(s)/group(s) have no date in filename. "
+                "Use file/metadata date for them? [y/N]: "
+            ).strip().lower()
+            if reply in ("y", "yes"):
+                use_file_date = True
+                print("Using file/metadata date for files without date in filename.")
+        except (EOFError, KeyboardInterrupt):
+            print("\nUsing default date (01_01) for files without date.")
+
+    print(f"Output folder: {out_dir} (prefix={prefix}, default_year={default_yr})")
+
+    temp_dir = Path(tempfile.mkdtemp(prefix=f"{prefix}_audio_"))
     used_outputs: set[str] = set()
     try:
-        # 1) Process part-groups: get date from first part's filename, then convert + merge
         for key, group in part_groups.items():
             part_nums = sorted(group.keys())
             files_ordered = [group[n] for n in part_nums]
             first_name = files_ordered[0].stem
-            parsed = parse_date_from_filename(first_name)
+            first_path = files_ordered[0]
+            parsed = parse_date_from_filename(first_name, default_yr)
+            if not parsed and use_file_date:
+                parsed = get_date_from_file_metadata(first_path, ffmpeg_exe if not what_if else None)
             if not parsed:
-                out_name = f"eskatologi_01_01_{DEFAULT_YEAR}.mp3"
+                out_name = f"{prefix}_01_01_{default_yr}.mp3"
             else:
                 day, month, year = parsed
-                out_name = output_basename(day, month, year) + ".mp3"
+                out_name = output_basename(prefix, day, month, year) + ".mp3"
             out_path = out_dir / out_name
             print(f"Group [{key}]: Parts {part_nums} -> {out_name}")
             if what_if:
@@ -226,19 +186,18 @@ def main() -> None:
             print(f"  -> {out_path}")
             used_outputs.add(out_name)
 
-        # 2) Standalone files
         for f in standalone:
-            parsed = parse_date_from_filename(f.stem)
+            parsed = parse_date_from_filename(f.stem, default_yr)
+            if not parsed and use_file_date:
+                parsed = get_date_from_file_metadata(f, ffmpeg_exe if not what_if else None)
             if parsed:
                 day, month, year = parsed
-                out_name = output_basename(day, month, year) + ".mp3"
+                out_name = output_basename(prefix, day, month, year) + ".mp3"
             else:
-                out_name = f"eskatologi_01_01_{DEFAULT_YEAR}.mp3"
-            # Avoid overwrite when same date as a group or another standalone
+                out_name = f"{prefix}_01_01_{default_yr}.mp3"
             if out_name in used_outputs:
                 suffix = 2
                 while out_name in used_outputs:
-                    # Keep format eskatologi_D_M_Y; add _2, _3 for duplicates
                     base = out_name.removesuffix(".mp3")
                     out_name = f"{base}_{suffix}.mp3"
                     suffix += 1
@@ -254,8 +213,6 @@ def main() -> None:
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
-    # Clear "done" signal so you know the script finished (it runs a long time)
-    import datetime
     done_msg = f"""
 ================================================================================
   DONE - Conversion finished at {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
@@ -263,7 +220,6 @@ def main() -> None:
 ================================================================================
 """
     print(done_msg)
-    # System beep (terminal bell) + optional Windows beep
     print("\a", end="", flush=True)
     try:
         import winsound

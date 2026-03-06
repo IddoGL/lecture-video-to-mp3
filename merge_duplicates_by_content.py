@@ -16,23 +16,7 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 
-try:
-    from imageio_ffmpeg import get_ffmpeg_exe
-except ImportError:
-    get_ffmpeg_exe = None
-
-
-def get_ffmpeg_path() -> str:
-    if get_ffmpeg_exe is not None:
-        try:
-            return get_ffmpeg_exe()
-        except RuntimeError:
-            pass
-    exe = shutil.which("ffmpeg")
-    if exe:
-        return exe
-    print("FFmpeg not found. Install: pip install imageio-ffmpeg", file=sys.stderr)
-    sys.exit(1)
+from lecture_audio_utils import get_ffmpeg, same_date_group
 
 
 def get_duration_seconds(ffmpeg_exe: str, path: Path) -> float:
@@ -57,11 +41,6 @@ def get_duration_seconds(ffmpeg_exe: str, path: Path) -> float:
                 h, m_, s, cs = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
                 return h * 3600 + m_ * 60 + s + cs / 100.0
     return 0.0
-
-
-def same_date_group(name: str) -> str | None:
-    m = re.match(r"eskatologi_(\d{2}_\d{2}_\d{4})(?:_\d+)?\.mp3$", name, re.IGNORECASE)
-    return m.group(1) if m else None
 
 
 # --- Transcription (faster-whisper) ---
@@ -172,6 +151,58 @@ def extract_segment_ffmpeg(ffmpeg_exe: str, path: Path, start_sec: float, end_se
     return r.returncode == 0 and out_path.exists()
 
 
+def _segment_text_for(segs: list[tuple[float, float, str]], start: float, end: float) -> str:
+    """Return text of segment matching (start, end), or empty string."""
+    for s_start, s_end, text in segs:
+        if abs(s_start - start) < 0.01 and abs(s_end - end) < 0.01:
+            return text or ""
+    return ""
+
+
+def _format_ts(sec: float) -> str:
+    """Format seconds as HH:MM:SS.mmm."""
+    h = int(sec // 3600)
+    m = int((sec % 3600) // 60)
+    s = sec % 60
+    return f"{h:02d}:{m:02d}:{s:06.3f}"
+
+
+def write_transcript_txt(
+    path: Path,
+    segments: list[tuple[float, float, str]],
+    title: str = "",
+) -> None:
+    """Write timestamped segments to a .txt file (one line per segment)."""
+    lines = []
+    if title:
+        lines.append(title)
+        lines.append("")
+    for start, end, text in segments:
+        if not text.strip():
+            continue
+        lines.append(f"[{_format_ts(start)} - {_format_ts(end)}] {text}")
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def build_merged_transcript_segments(
+    blocks: list[tuple[str, float, float, int]],
+    segs_a: list[tuple[float, float, str]],
+    segs_b: list[tuple[float, float, str]],
+) -> list[tuple[float, float, str]]:
+    """Build (start_sec, end_sec, text) in merged order with running timeline."""
+    result: list[tuple[float, float, str]] = []
+    t = 0.0
+    for src, start, end, _ in blocks:
+        dur = end - start
+        if dur <= 0:
+            continue
+        segs = segs_a if src == "a" else segs_b
+        text = _segment_text_for(segs, start, end)
+        result.append((t, t + dur, text))
+        t += dur
+    return result
+
+
 def concat_mp3_ffmpeg(ffmpeg_exe: str, segment_paths: list[Path], out_path: Path) -> bool:
     if not segment_paths:
         return False
@@ -192,12 +223,15 @@ def concat_mp3_ffmpeg(ffmpeg_exe: str, segment_paths: list[Path], out_path: Path
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Merge same-date duplicates by content alignment (Whisper + GPU).")
+    parser.add_argument("--prefix", default="eskatologi", help="Filename prefix used by convert_to_audio (default: eskatologi)")
     parser.add_argument("--audio-dir", default=None, help="Audio folder (default: script_dir/Audio)")
     parser.add_argument("--model", default="small", choices=["tiny", "base", "small", "medium", "large-v2", "large-v3"], help="Whisper model size")
     parser.add_argument("--language", default=None, help="Language code (default: auto-detect for mixed Indonesian/English)")
     parser.add_argument("--dry-run", action="store_true", help="Only print what would be done; no changes")
     parser.add_argument("--cpu", action="store_true", help="Use CPU only (skip CUDA; use if cublas64_12.dll or CUDA is missing)")
     parser.add_argument("--output-dir", default="Merged", help="Folder for merged output (default: Audio/Merged); originals are never deleted")
+    parser.add_argument("--transcript-dir", default="Transcripts", help="Subfolder for transcript .txt files (default: Transcripts under merge output; e.g. Audio/Merged/Transcripts)")
+    parser.add_argument("--no-save-transcript", action="store_true", help="Do not save transcription .txt files (merged + per-source)")
     parser.add_argument("--log", default=None, help="Log file path (default: Audio/merge_YYYYMMDD_HHMMSS.log)")
     args = parser.parse_args()
 
@@ -206,9 +240,12 @@ def main() -> None:
     if not audio_dir.is_dir():
         print("Audio folder not found:", audio_dir)
         return
+    prefix = (args.prefix or "eskatologi").strip() or "eskatologi"
     # Merged files go to a separate folder so originals are kept
     out_dir = audio_dir / args.output_dir if not Path(args.output_dir).is_absolute() else Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    # Transcripts go into a subfolder to keep merge output ordered
+    transcript_dir = out_dir / args.transcript_dir if not Path(args.transcript_dir).is_absolute() else Path(args.transcript_dir)
 
     log_lines: list[str] = []
     log_path = Path(args.log) if args.log else audio_dir / f"merge_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
@@ -219,12 +256,12 @@ def main() -> None:
     log(f"Merge (content-aware) started at {datetime.now().isoformat()}")
     log(f"Audio dir: {audio_dir}")
     log(f"Output dir (merged): {out_dir}")
-    log(f"Options: model={args.model}, dry_run={args.dry_run}, cpu={args.cpu}")
+    log(f"Options: model={args.model}, dry_run={args.dry_run}, cpu={args.cpu}, save_transcript={not args.no_save_transcript}, transcript_dir={transcript_dir}")
 
     mp3s = sorted(audio_dir.glob("*.mp3"))
     by_date: dict[str, list[Path]] = {}
     for path in mp3s:
-        key = same_date_group(path.name)
+        key = same_date_group(path.name, prefix)
         if key:
             by_date.setdefault(key, []).append(path)
     duplicates = {k: sorted(v) for k, v in by_date.items() if len(v) > 1}
@@ -245,7 +282,7 @@ def main() -> None:
         print("Install faster-whisper: pip install faster-whisper", file=sys.stderr)
         sys.exit(1)
 
-    ffmpeg_exe = get_ffmpeg_path()
+    ffmpeg_exe = get_ffmpeg()
     device = "cpu" if args.cpu else "cuda"
     compute_type = "int8" if device == "cpu" else "float16"
     print("=" * 60)
@@ -282,7 +319,7 @@ def main() -> None:
             log(f"SKIP [{date_key}]: only 2-file groups supported (found {len(paths)} files)")
             continue
         path_a, path_b = paths[0], paths[1]
-        out_name = f"eskatologi_{date_key}.mp3"
+        out_name = f"{prefix}_{date_key}.mp3"
         out_path = out_dir / out_name
         print(f"\n--- Date {date_key} ---")
         print(f"  File A: {path_a.name}")
@@ -292,18 +329,32 @@ def main() -> None:
         if args.dry_run:
             print("  [Dry-run] Would transcribe both, align, and merge.")
             log(f"[DRY-RUN] Would merge [{date_key}]: {path_a.name} + {path_b.name} -> {out_name}")
+            if not args.no_save_transcript:
+                log(f"  [DRY-RUN] Would save transcripts to {transcript_dir.name}/: {prefix}_{date_key}_transcript.txt, _source_A.txt, _source_B.txt")
             continue
 
+        save_transcript = not args.no_save_transcript
         log(f"MERGING [{date_key}]: A={path_a.name}, B={path_b.name} -> {out_name}")
+        log(f"  Input A: {path_a.name}  Input B: {path_b.name}")
         print("  Transcribing A...")
         segs_a = transcribe_file(model, path_a, args.language)
         print(f"    -> {len(segs_a)} segments")
+        dur_a = sum(e - s for s, e, _ in segs_a)
+        log(f"  File A: {len(segs_a)} segments, total duration {dur_a:.1f}s")
         print("  Transcribing B...")
         segs_b = transcribe_file(model, path_b, args.language)
         print(f"    -> {len(segs_b)} segments")
+        dur_b = sum(e - s for s, e, _ in segs_b)
+        log(f"  File B: {len(segs_b)} segments, total duration {dur_b:.1f}s")
 
         blocks = align_segments(segs_a, segs_b, sim_threshold=0.45)
-        print(f"  Aligned -> {len(blocks)} blocks")
+        # Duration used from each source in merged output
+        used_a = sum(e - s for src, s, e, _ in blocks if src == "a")
+        used_b = sum(e - s for src, s, e, _ in blocks if src == "b")
+        n_from_a = sum(1 for b in blocks if b[0] == "a")
+        n_from_b = sum(1 for b in blocks if b[0] == "b")
+        log(f"  Aligned: {len(blocks)} blocks (from A: {n_from_a} blocks, {used_a:.1f}s; from B: {n_from_b} blocks, {used_b:.1f}s)")
+        print(f"  Aligned -> {len(blocks)} blocks (A: {used_a:.1f}s, B: {used_b:.1f}s used in merge)")
 
         tmp_dir = Path(tempfile.mkdtemp(prefix="merge_"))
         try:
@@ -315,12 +366,49 @@ def main() -> None:
                     segment_files.append(seg_path)
             if not segment_files:
                 print("  [Error] No segments extracted.")
+                log(f"  ERROR: No segments extracted for {out_name}")
                 continue
             print(f"  Exporting {len(segment_files)} segments -> {out_name} ...")
             merged_tmp = tmp_dir / "merged.mp3"
             if concat_mp3_ffmpeg(ffmpeg_exe, segment_files, merged_tmp):
                 shutil.move(str(merged_tmp), str(out_path))
-                log(f"  CREATED: {out_dir.name}/{out_name} (from {path_a.name} + {path_b.name}); originals kept")
+                merged_dur = sum(
+                    end - start for _, start, end, _ in blocks
+                )
+                log(f"  CREATED: {out_dir.name}/{out_name} (merged duration {merged_dur:.1f}s); originals kept")
+                log(f"  Output files: {out_name}")
+
+                if save_transcript:
+                    transcript_dir.mkdir(parents=True, exist_ok=True)
+                    merged_segs = build_merged_transcript_segments(blocks, segs_a, segs_b)
+                    transcript_path = transcript_dir / f"{prefix}_{date_key}_transcript.txt"
+                    write_transcript_txt(
+                        transcript_path,
+                        merged_segs,
+                        title=f"Merged transcript: {path_a.name} + {path_b.name}",
+                    )
+                    log(f"  Transcript (merged): {transcript_dir.name}/{transcript_path.name}")
+
+                    path_a_txt = transcript_dir / f"{prefix}_{date_key}_source_A.txt"
+                    write_transcript_txt(
+                        path_a_txt,
+                        segs_a,
+                        title=f"Source A: {path_a.name}",
+                    )
+                    log(f"  Transcript (source A): {transcript_dir.name}/{path_a_txt.name}")
+
+                    path_b_txt = transcript_dir / f"{prefix}_{date_key}_source_B.txt"
+                    write_transcript_txt(
+                        path_b_txt,
+                        segs_b,
+                        title=f"Source B: {path_b.name}",
+                    )
+                    log(f"  Transcript (source B): {transcript_dir.name}/{path_b_txt.name}")
+
+                    print(f"  Transcripts saved to {transcript_dir.name}/: {prefix}_{date_key}_transcript.txt, _source_A.txt, _source_B.txt")
+                else:
+                    log(f"  Transcripts: not saved (--no-save-transcript)")
+
                 print(f"  Done. Merged file saved to {out_dir.name}/; originals unchanged.")
             else:
                 print("  [Error] Concat failed.")

@@ -20,23 +20,7 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 
-try:
-    from imageio_ffmpeg import get_ffmpeg_exe
-except ImportError:
-    get_ffmpeg_exe = None
-
-
-def get_ffmpeg_path() -> str:
-    if get_ffmpeg_exe is not None:
-        try:
-            return get_ffmpeg_exe()
-        except RuntimeError:
-            pass
-    exe = shutil.which("ffmpeg")
-    if exe:
-        return exe
-    print("FFmpeg not found. Install: pip install imageio-ffmpeg", file=sys.stderr)
-    sys.exit(1)
+from lecture_audio_utils import get_ffmpeg, same_date_group
 
 
 def get_duration_seconds(ffmpeg_exe: str, path: Path) -> float:
@@ -97,16 +81,9 @@ def trim_silence_ffmpeg(ffmpeg_exe: str, path: Path, out_path: Path) -> bool:
     return result.returncode == 0 and out_path.exists()
 
 
-def same_date_group(name: str) -> str | None:
-    """Return base date key for duplicate grouping."""
-    m = re.match(r"eskatologi_(\d{2}_\d{2}_\d{4})(?:_\d+)?\.mp3$", name, re.IGNORECASE)
-    if m:
-        return m.group(1)
-    return None
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description="Post-process Audio: trim silence, resolve duplicates.")
+    parser.add_argument("--prefix", default="eskatologi", help="Filename prefix used by convert_to_audio (default: eskatologi)")
     parser.add_argument("--audio-dir", default=None, help="Audio folder (default: script_dir/Audio)")
     parser.add_argument("--no-trim", action="store_true", help="Skip silence trimming")
     parser.add_argument("--no-dedup", action="store_true", help="Skip duplicate resolution (no files deleted)")
@@ -125,7 +102,8 @@ def main() -> None:
         print("No MP3 files in Audio folder.")
         return
 
-    ffmpeg_exe = get_ffmpeg_path()
+    prefix = (args.prefix or "eskatologi").strip() or "eskatologi"
+    ffmpeg_exe = get_ffmpeg()
     log_lines: list[str] = []
     log_path = Path(args.log) if args.log else audio_dir / f"postprocess_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
 
@@ -162,15 +140,15 @@ def main() -> None:
                         tmp.rename(path)
                         saved = orig_dur - new_dur
                         print(f"    Trimmed {saved:.1f}s silence.")
-                        log(f"TRIMMED: {path.name} — removed {saved:.1f}s leading/trailing silence.")
+                        log(f"TRIMMED: {path.name} — removed {saved:.1f}s leading/trailing silence (before: {orig_dur:.1f}s, after: {new_dur:.1f}s).")
                     else:
                         tmp.unlink(missing_ok=True)
                         print(f"    No significant silence trimmed; file unchanged.")
-                        log(f"UNCHANGED: {path.name} — no significant silence trimmed.")
+                        log(f"UNCHANGED: {path.name} — no significant silence trimmed (duration: {orig_dur:.1f}s).")
                 else:
                     tmp.unlink(missing_ok=True)
                     print(f"    [Error] Trim failed; file unchanged.")
-                    log(f"ERROR: {path.name} — trim failed; file unchanged.")
+                    log(f"ERROR: {path.name} — trim failed; file unchanged (duration: {orig_dur:.1f}s).")
             except Exception as e:
                 print(f"    [Error] {e}")
                 log(f"ERROR: {path.name} — {e}")
@@ -186,7 +164,7 @@ def main() -> None:
         print("\n[2/2] Resolving duplicates (keeping more complete and clearer)...")
         by_date: dict[str, list[Path]] = {}
         for path in mp3s:
-            key = same_date_group(path.name)
+            key = same_date_group(path.name, prefix)
             if key:
                 by_date.setdefault(key, []).append(path)
         duplicates = {k: v for k, v in by_date.items() if len(v) > 1}
@@ -209,14 +187,20 @@ def main() -> None:
                 metrics.sort(key=lambda x: (x[1], x[2]), reverse=True)
                 keep = metrics[0]
                 remove = metrics[1:]
-                print(f"    Keeping: {keep[0].name} (duration={keep[1]:.1f}s, mean_volume={keep[2]:.1f} dB)")
-                log(f"DEDUP group [{date_key}]: KEPT {keep[0].name} (duration={keep[1]:.1f}s, mean_volume={keep[2]:.1f} dB)")
+                keep_name, keep_dur, keep_vol = keep[0].name, keep[1], keep[2]
+                print(f"    Keeping: {keep_name} (duration={keep_dur:.1f}s, mean_volume={keep_vol:.1f} dB)")
+                log(f"DEDUP group [{date_key}]:")
+                log(f"  KEPT: {keep_name} (duration={keep_dur:.1f}s, mean_volume={keep_vol:.1f} dB) — chosen as longer and/or clearer.")
                 for r in remove:
-                    print(f"    Removing (less complete or lower clarity): {r[0].name}")
-                    reason = f"duplicate of same date; kept {keep[0].name} (longer and/or clearer)"
-                    log(f"  REMOVED: {r[0].name} — {reason}")
+                    r_name, r_dur, r_vol = r[0].name, r[1], r[2]
+                    print(f"    Removing (less complete or lower clarity): {r_name}")
+                    log(f"  REMOVED: {r_name} (duration={r_dur:.1f}s, mean_volume={r_vol:.1f} dB) — duplicate of same date; kept {keep_name} (longer and/or clearer).")
                     if not args.dry_run:
                         r[0].unlink()
+                    else:
+                        log(f"    [DRY-RUN] Would delete {r_name} (not deleted).")
+            if args.dry_run and duplicates:
+                log("  [DRY-RUN] No files were deleted.")
             print("  Duplicate resolution done.")
     else:
         print("\n[2/2] Duplicate resolution skipped (--no-dedup).")
