@@ -26,16 +26,27 @@ from lecture_audio_utils import (
 )
 
 
+# Patterns that identify a file as part N of a partitioned recording (must match at end of filename stem).
+# Each is (regex_with_one_group_for_digit, regex_to_remove_for_base_name).
+_PART_PATTERNS: list[tuple[str, str]] = [
+    (r"\bpart\s*(\d+)\s*$", r"\s*part\s*\d+\s*$"),           # Part 1, Part 2, part 3, PART 4
+    (r"\bep(?:isode)?\.?\s*(\d+)\s*$", r"\s*ep(?:isode)?\.?\s*\d+\s*$"),  # Episode 1, Ep 2, Ep. 3
+    (r"\s*\((\d+)\)\s*$", r"\s*\(\d+\)\s*$"),                 # Something (1), Something (2)
+    (r"(?<!\d)\s*-\s*(\d+)\s*$", r"\s*-\s*\d+\s*$"),          # Something - 1 (not 2026-02-13)
+]
+
+
 def part_info(name: str) -> tuple[bool, int | None, str]:
     """Returns (is_part, part_number or None, base_name_for_grouping)."""
     base = Path(name).stem
-    m = re.search(r"\bpart\s*(\d+)\s*$", base, re.IGNORECASE)
-    if not m:
-        return (False, None, base)
-    part_num = int(m.group(1))
-    base_trimmed = re.sub(r"\s*part\s*\d+\s*$", "", base, flags=re.IGNORECASE).strip()
-    base_trimmed = re.sub(r"\s+\d{2}-\d{2}-\d{2}\s+", " ", base_trimmed).strip()
-    return (True, part_num, base_trimmed)
+    for pattern, remove_pattern in _PART_PATTERNS:
+        m = re.search(pattern, base, re.IGNORECASE)
+        if m:
+            part_num = int(m.group(1))
+            base_trimmed = re.sub(remove_pattern, "", base, flags=re.IGNORECASE).strip()
+            base_trimmed = re.sub(r"\s+\d{2}-\d{2}-\d{2}\s+", " ", base_trimmed).strip()
+            return (True, part_num, base_trimmed)
+    return (False, None, base)
 
 
 def convert_to_mp3(ffmpeg_exe: str, src: Path, dst: Path) -> bool:

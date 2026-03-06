@@ -37,9 +37,22 @@ project/
 
 Reads from **Source/**, writes to **Audio/**.
 
-- Combines "Part 1", "Part 2", … into one file per date.
+- Combines **partitioned files** (parts, episodes, etc.) into one file per date — see below for recognized names.
 - Names: `{prefix}_{day:02d}_{month:02d}_{year}.mp3`. Default prefix is `eskatologi`; default year is **current year** when not in the filename.
 - Originals in Source/ are not modified.
+
+### Partitioned filenames (merged into one MP3 per group)
+
+Files that look like “part 1”, “part 2” of the same recording are merged in order into a single MP3. The script recognizes the following **at the end of the filename** (before the extension):
+
+| Pattern | Examples (filename stem) |
+|--------|---------------------------|
+| **Part N** | `Lecture Part 1`, `Zoom Meeting 2026-02-13 Part 2`, `Recording part 3`, `Talk PART 4` |
+| **Episode N / Ep N / Ep. N** | `Course Episode 1`, `Session Ep 2`, `Class Ep. 3` |
+| **(N)** | `Recording (1)`, `Meeting (2)` |
+| **- N** (dash then number at end) | `Lecture - 1`, `Session - 2` (dates like `2026-02-13` are not treated as part numbers) |
+
+All patterns are case-insensitive. Files in the same group (same base name after removing the part suffix) are sorted by part number and concatenated. The date for the output file is taken from the first part’s filename (or from file metadata if you use `--use-file-date` and the name has no date).
 
 ```bash
 python convert_to_audio.py --what-if   # preview (default prefix: eskatologi)
